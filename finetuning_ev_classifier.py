@@ -126,6 +126,72 @@ def plot_confusion_matrix(confusion, class_names, save_path, title='Confusion Ma
     plt.close()
 
 
+def plot_roc_pr_curves(model, dataloader, device, save_path, model_name=''):
+    """이진 분류용 ROC + PR 곡선 (발표용 임팩트 큰 그래프)
+    - ROC: 모델이 EV/일반을 얼마나 잘 구분하는지 (AUC가 1에 가까울수록 좋음)
+    - PR : 불균형 데이터에서 ROC보다 더 신뢰성 높은 지표"""
+    model.eval()
+    all_probs, all_labels = [], []
+    with torch.no_grad():
+        for inputs, labels in dataloader:
+            inputs = inputs.to(device)
+            logits = model(inputs)
+            probs = torch.softmax(logits, dim=1)[:, 1]   # ev_true 클래스의 확률
+            all_probs.extend(probs.cpu().numpy())
+            all_labels.extend(labels.cpu().numpy())
+    all_probs = np.array(all_probs)
+    all_labels = np.array(all_labels)
+
+    # 임계값 0~1을 100단계로 ROC/PR 계산
+    thresholds = np.linspace(0, 1, 101)
+    tpr_list, fpr_list, prec_list, rec_list = [], [], [], []
+    for t in thresholds:
+        preds = (all_probs >= t).astype(int)
+        tp = ((preds == 1) & (all_labels == 1)).sum()
+        fp = ((preds == 1) & (all_labels == 0)).sum()
+        fn = ((preds == 0) & (all_labels == 1)).sum()
+        tn = ((preds == 0) & (all_labels == 0)).sum()
+        tpr = tp / max(tp + fn, 1)             # = Recall
+        fpr = fp / max(fp + tn, 1)
+        prec = tp / max(tp + fp, 1)
+        rec = tpr
+        tpr_list.append(tpr); fpr_list.append(fpr)
+        prec_list.append(prec); rec_list.append(rec)
+
+    # AUC (사다리꼴 적분)
+    fpr_arr, tpr_arr = np.array(fpr_list)[::-1], np.array(tpr_list)[::-1]
+    auc_roc = float(np.trapezoid(tpr_arr, fpr_arr))
+    rec_arr, prec_arr = np.array(rec_list), np.array(prec_list)
+    sort_idx = np.argsort(rec_arr)
+    auc_pr = float(np.trapezoid(prec_arr[sort_idx], rec_arr[sort_idx]))
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+    # ROC
+    axes[0].plot(fpr_list, tpr_list, marker='.', color='#4C72B0', label=f'ROC (AUC={auc_roc:.4f})')
+    axes[0].plot([0, 1], [0, 1], 'k--', alpha=0.4, label='Random')
+    axes[0].set_xlabel('False Positive Rate', fontsize=11)
+    axes[0].set_ylabel('True Positive Rate (Recall)', fontsize=11)
+    axes[0].set_title(f'{model_name} - ROC Curve', fontsize=12)
+    axes[0].legend(loc='lower right')
+    axes[0].grid(True, linestyle='--', alpha=0.4)
+    axes[0].set_xlim(0, 1); axes[0].set_ylim(0, 1.02)
+
+    # PR
+    axes[1].plot(rec_list, prec_list, marker='.', color='#C44E52', label=f'PR (AUC={auc_pr:.4f})')
+    axes[1].set_xlabel('Recall', fontsize=11)
+    axes[1].set_ylabel('Precision', fontsize=11)
+    axes[1].set_title(f'{model_name} - Precision-Recall Curve', fontsize=12)
+    axes[1].legend(loc='lower left')
+    axes[1].grid(True, linestyle='--', alpha=0.4)
+    axes[1].set_xlim(0, 1); axes[1].set_ylim(0, 1.02)
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=120)
+    plt.close()
+    return auc_roc, auc_pr
+
+
 def plot_model_comparison(summary_dict, save_path):
     """3개 모델 성능 비교 막대차트 (발표용)"""
     models_list = list(summary_dict.keys())
@@ -219,8 +285,8 @@ def run_experiments():
 
     data_dir = './korea_ev'
     batch_size = 32
-    num_epochs = 30
-    patience = 5
+    num_epochs = 50
+    patience = 10
 
     # ── 데이터 전처리 ──
     # train: 데이터 증강 적용 (하늘색 보존 위해 hue는 아주 약하게)
@@ -270,7 +336,10 @@ def run_experiments():
     }
 
     # 실험할 모델들
-    experiments = ['efficientnet_b0', 'mobilenet_v3', 'resnet18']
+    experiments = ['efficientnet_b0', 
+                   'mobilenet_v3', 
+                   'resnet18'
+                   ]
 
     # 3개 모델 최종 성능 저장 (발표용 비교표)
     final_summary = {}
@@ -457,6 +526,13 @@ def run_experiments():
             title=f'{exp_name} - Confusion Matrix'
         )
 
+        # ── ROC + PR 곡선 (이진 분류 임팩트 그래프, 발표용) ──
+        roc_pr_path = f'roc_pr_ev_{exp_name}.png'
+        auc_roc, auc_pr = plot_roc_pr_curves(model, dataloaders['val'], device,
+                                              roc_pr_path, model_name=exp_name)
+        print(f"  [{exp_name}] ROC AUC: {auc_roc:.4f} | PR AUC: {auc_pr:.4f}")
+        print(f"  [{exp_name}] ROC/PR 곡선 저장: {roc_pr_path}")
+
         # ── ONNX 변환 (베스트 모델이 이미 model에 로드된 상태) ──
         onnx_path = f'best_ev_{exp_name}.onnx'
         export_to_onnx(model, exp_name, onnx_path, device)
@@ -467,6 +543,8 @@ def run_experiments():
             'ev_recall': final_metrics[ev_true_idx]['recall'],
             'ev_precision': final_metrics[ev_true_idx]['precision'],
             'ev_f1': final_metrics[ev_true_idx]['f1'],
+            'auc_roc': float(auc_roc),                     # ROC 곡선 아래 면적
+            'auc_pr':  float(auc_pr),                      # PR 곡선 아래 면적
             'confusion': confusion.tolist(),
             'train_seconds': train_elapsed,                # 모델 학습 소요(초)
             'train_time_str': format_elapsed(train_elapsed),  # 사람이 읽기 쉬운 형식

@@ -5,7 +5,7 @@ from ultralytics import YOLO
 def run_overnight_experiments():
     experiments = [
         # YOLO11s: 해상도 640, AdamW
-        {'exp_name': '01_11s_640_adamw', 'model': 'yolo11s.pt', 'imgsz': 640, 'batch': 8, 'optimizer': 'AdamW'},
+        #{'exp_name': '01_11s_640_adamw', 'model': 'yolo11s.pt', 'imgsz': 640, 'batch': 8, 'optimizer': 'AdamW'},
 
         # YOLO11s: 해상도 800, AdamW (번호판은 작으니 고해상도)
         {'exp_name': '02_11s_800_adamw', 'model': 'yolo11s.pt', 'imgsz': 800, 'batch': 4, 'optimizer': 'AdamW'},
@@ -26,18 +26,21 @@ def run_overnight_experiments():
 
         model.train(
             data='data.yaml',
-            epochs=300,            # 넉넉하게 300 (얼리스탑핑이 잡아줌)
-            patience=30,           # 30번 동안 개선 없으면 다음 실험으로 넘어감
-            batch=exp['batch'],    
-            imgsz=exp['imgsz'],    # 변경된 이미지 사이즈 적용
-            optimizer=exp['optimizer'], # 변경된 옵티마이저 적용
-            project='Overnight_Experiments', 
-            name=exp['exp_name'],  
+            epochs=300,
+            patience=30,
+            batch=exp['batch'],
+            imgsz=exp['imgsz'],
+            optimizer=exp['optimizer'],
+            lr0=0.001 if exp['optimizer'] == 'AdamW' else 0.01,  # AdamW는 lr 낮춰야 함
+            amp=False,             # AMP 비활성화 (NaN 원인)
+            project='Overnight_Experiments',
+            name=exp['exp_name'],
             device=0,
             workers=0,
             exist_ok=True,
             plots=True
         )
+
         print(f"✅ {exp['exp_name']} 실험 완료!\n")
 
     total_end_time = time.time()

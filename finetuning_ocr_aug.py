@@ -32,6 +32,8 @@ PARENT_DIR     = os.path.dirname(os.path.abspath(__file__))
 PADDLE_OCR_DIR = os.path.join(PARENT_DIR, 'PaddleOCR')
 DATA_DIR       = os.path.join(PARENT_DIR, 'ocr_train_data_v1')
 REPORT_DIR     = os.path.join(PARENT_DIR, 'training_report_aug')
+# 비교 차트(5개국)용: 원본 학습 결과 폴더 (korea/china/brazil 메트릭이 여기 있음)
+ORIGINAL_REPORT_DIR = os.path.join(PARENT_DIR, 'training_report')
 
 COUNTRIES = {
     'europe': (
@@ -91,18 +93,36 @@ def dir_size_mb(path):
 # ════════════════════════════════════════════════════════
 #  STEP 3. Config YAML 생성 + 백업
 # ════════════════════════════════════════════════════════
-def _find_pretrained_path(model_name):
+def _find_pretrained_path(country, model_name):
+    """3단계 자동 폴백:
+       1순위: 이전 finetuning_ocr.py 학습 결과 (output/rec_{country}/best_model/)
+       2순위: PaddleOCR 공식 사전학습 모델 (pretrained_models/{model_name}/)
+       3순위: None (처음부터 학습 = from scratch)
+    """
+    # 1순위: 이미 fine-tuning된 모델이 있으면 그걸 베이스로
+    prev_finetuned = os.path.join(PADDLE_OCR_DIR, 'output', f'rec_{country}', 'best_model', 'model')
+    if os.path.exists(prev_finetuned + '.pdparams'):
+        rel = os.path.relpath(prev_finetuned, PADDLE_OCR_DIR)
+        print(f"  [{country}] 이전 학습 결과 사용: {rel}")
+        return rel
+
+    # 2순위: PaddleOCR 공식 사전학습 모델
     base_dir = os.path.join(PADDLE_OCR_DIR, 'pretrained_models', model_name)
-    if not os.path.exists(base_dir): return None
-    candidates = [
-        os.path.join(base_dir, 'best_model', 'model'),
-        os.path.join(base_dir, 'best_accuracy', 'model'),
-        os.path.join(base_dir, 'best_accuracy'),
-        os.path.join(base_dir, 'model'),
-    ]
-    for path in candidates:
-        if os.path.exists(path + '.pdparams'):
-            return os.path.relpath(path, PADDLE_OCR_DIR)
+    if os.path.exists(base_dir):
+        candidates = [
+            os.path.join(base_dir, 'best_model', 'model'),
+            os.path.join(base_dir, 'best_accuracy', 'model'),
+            os.path.join(base_dir, 'best_accuracy'),
+            os.path.join(base_dir, 'model'),
+        ]
+        for path in candidates:
+            if os.path.exists(path + '.pdparams'):
+                rel = os.path.relpath(path, PADDLE_OCR_DIR)
+                print(f"  [{country}] 공식 사전학습 모델 사용: {rel}")
+                return rel
+
+    # 3순위: 처음부터 학습
+    print(f"  [{country}] 사전학습 모델 없음 → 처음부터 학습 (from scratch)")
     return None
 
 def generate_configs():
@@ -116,9 +136,18 @@ def generate_configs():
 
     for country, (model_name, lang, url) in COUNTRIES.items():
         dict_path  = os.path.join('..', 'ocr_train_data_v1', country, 'ocr_dataset', f'{country}_dict.txt')
-        pretrained = _find_pretrained_path(model_name)
-        if not pretrained:
-            pretrained = os.path.join('pretrained_models', model_name, 'best_model', 'model')
+        # 사전학습 모델: 이전 학습 결과 → 공식 사전학습 → None(scratch) 순으로 자동 탐색
+        pretrained = _find_pretrained_path(country, model_name)
+        # pretrained가 None이면 PaddleOCR이 weight를 무작위 초기화 후 학습
+
+        # from-scratch면 학습률·warmup을 보정 (수렴 안정성)
+        if pretrained is None:
+            lr_value     = 0.001          # scratch는 더 큰 lr 필요
+            warmup_value = 10             # warmup도 길게
+            print(f"  [{country}] scratch 모드 → lr=0.001, warmup=10 epoch 자동 적용")
+        else:
+            lr_value     = LEARNING_RATE  # fine-tune 기본값 (0.0005)
+            warmup_value = WARMUP_EPOCH
 
         # 🚨 오류 완벽 수정: Head 구조 정확히 맞춤
         config = {
@@ -144,7 +173,7 @@ def generate_configs():
             },
             'Optimizer': {
                 'name': 'Adam', 'beta1': 0.9, 'beta2': 0.999,
-                'lr': {'name': 'Cosine', 'learning_rate': LEARNING_RATE, 'warmup_epoch': WARMUP_EPOCH},
+                'lr': {'name': 'Cosine', 'learning_rate': lr_value, 'warmup_epoch': warmup_value},
                 'regularizer': {'name': 'L2', 'factor': 3.0e-05},
             },
             'Architecture': {
@@ -320,7 +349,26 @@ def train_country(gpu_id, country):
     metrics_path = os.path.join(metrics_dir, f'{country}_metrics.json')
     with open(metrics_path, 'w', encoding='utf-8') as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
-    print(f"  [DONE] {country} | {metrics['elapsed_minutes']:.1f}min | best_acc={metrics['best_acc']:.4f}")
+
+    # ── silent failure 감지: 학습이 한 번도 못 돈 경우 에러 로그 출력 ──
+    if proc.returncode != 0 or (metrics['elapsed_minutes'] < 0.5 and not metrics['train_steps']):
+        print(f"  [!!] [{country}] 학습 실패 (returncode={proc.returncode}, "
+              f"elapsed={metrics['elapsed_minutes']:.1f}min, train_steps=0)")
+        if os.path.exists(log_path):
+            print(f"  ---- [{country}] 에러 로그 (마지막 30줄) ----")
+            try:
+                with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+                    lines = f.readlines()
+                    for line in lines[-30:]:
+                        print(f"  | {line.rstrip()}")
+            except Exception:
+                pass
+            print(f"  ---- 전체 로그: {log_path} ----")
+        else:
+            print(f"  [!!] log 파일도 안 만들어짐 → PaddleOCR 환경 자체 문제 가능성")
+            print(f"  수동 실행 권장: cd {PADDLE_OCR_DIR} && python tools/train.py -c {config_path}")
+    else:
+        print(f"  [DONE] {country} | {metrics['elapsed_minutes']:.1f}min | best_acc={metrics['best_acc']:.4f}")
 
 def run_training():
     print("\n" + "=" * 60)
@@ -341,6 +389,154 @@ def run_training():
                 for f in futures: f.result()
     print(f"\n  === 증강 학습 완료: {(time.time() - total_start) / 60:.1f}분 ===")
 
+def _load_metrics(country, report_dir):
+    """주어진 폴더에서 country의 메트릭 JSON 로드. 없으면 None"""
+    path = os.path.join(report_dir, 'metrics', f'{country}_metrics.json')
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def analyze_and_visualize():
+    """발표용 차트 3종 자동 생성:
+       1) 국가별 Validation Accuracy 곡선 (best 포인트 표시)
+       2) 국가별 Training Loss 곡선
+       3) 5개국 Best Accuracy Comparison 막대차트 (증강 결과 우선, 없으면 원본 사용)
+    """
+    print("\n" + "=" * 60)
+    print("  STEP 4-1. 발표용 차트 생성")
+    print("=" * 60)
+
+    if not HAS_MPL:
+        print("  [!] matplotlib 없음 → pip install matplotlib")
+        return
+
+    chart_dir = ensure_dir(os.path.join(REPORT_DIR, 'charts'))
+
+    # 5개국 색상 팔레트 (비교 차트와 톤 통일)
+    colors = {
+        'korea':  '#E53935',  # 빨강
+        'china':  '#FDD835',  # 노랑
+        'brazil': '#43A047',  # 초록
+        'europe': '#1E88E5',  # 파랑
+        'india':  '#FB8C00',  # 주황
+    }
+
+    # ───────────────────────────────────────────
+    # 1) & 2) 증강 학습 국가(europe, india)의 개별 곡선
+    # ───────────────────────────────────────────
+    for country in COUNTRIES:
+        m = _load_metrics(country, REPORT_DIR)
+        if not m:
+            print(f"  [{country}] 메트릭 없음 (건너뜀)")
+            continue
+
+        c = colors.get(country, '#666666')
+
+        # ── 1) Validation Accuracy 곡선 ──
+        if m.get('eval_steps'):
+            eval_steps = [e['step'] for e in m['eval_steps']]
+            # 0~1 범위 밖 값은 NaN으로 마스킹 (PaddleOCR 로그 파싱 노이즈 제거)
+            accs = [e['acc'] if 0.0 <= e['acc'] <= 1.0 else float('nan')
+                    for e in m['eval_steps']]
+
+            fig, ax = plt.subplots(figsize=(10, 4))
+            ax.plot(eval_steps, accs, color=c, marker='o', markersize=3, linewidth=1.2)
+
+            # best 포인트 표시 (NaN 제외하고 최댓값)
+            valid = [(s, a) for s, a in zip(eval_steps, accs) if a == a]  # NaN 제외
+            if valid:
+                bs, ba = max(valid, key=lambda x: x[1])
+                ax.axhline(y=ba, color='gray', linestyle='--', alpha=0.5)
+                ax.annotate(
+                    f'Best: {ba:.4f}',
+                    xy=(bs, ba),
+                    xytext=(10, 10), textcoords='offset points',
+                    fontsize=11, fontweight='bold',
+                    arrowprops=dict(arrowstyle='->', color='gray'),
+                )
+
+            ax.set_xlabel('Step')
+            ax.set_ylabel('Accuracy')
+            ax.set_title(f'{country.upper()} - Validation Accuracy')
+            ax.grid(True, alpha=0.3)
+            # Y축 범위 자동 (best 근처를 보기 좋게)
+            valid_accs = [a for a in accs if a == a]
+            if valid_accs:
+                ymin = max(0.0, min(valid_accs) - 0.05)
+                ymax = min(1.0, max(valid_accs) + 0.05)
+                ax.set_ylim(ymin, ymax)
+            plt.tight_layout()
+            plt.savefig(os.path.join(chart_dir, f'{country}_accuracy.png'), dpi=120)
+            plt.close()
+            print(f"  [{country}] {country}_accuracy.png 저장 완료")
+
+        # ── 2) Training Loss 곡선 ──
+        if m.get('train_steps'):
+            steps  = [s['step'] for s in m['train_steps']]
+            losses = [s['loss'] for s in m['train_steps']]
+
+            fig, ax = plt.subplots(figsize=(10, 4))
+            ax.plot(steps, losses, color='#42A5F5', linewidth=0.9, alpha=0.85,
+                    label='Total Loss')
+            ax.set_xlabel('Step')
+            ax.set_ylabel('Loss')
+            ax.set_title(f'{country.upper()} - Training Loss')
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(os.path.join(chart_dir, f'{country}_loss.png'), dpi=120)
+            plt.close()
+            print(f"  [{country}] {country}_loss.png 저장 완료")
+
+    # ───────────────────────────────────────────
+    # 3) 5개국 Best Accuracy 비교 막대차트
+    #    증강 결과(REPORT_DIR) 우선, 없으면 원본(ORIGINAL_REPORT_DIR) 사용
+    # ───────────────────────────────────────────
+    all_countries = ['korea', 'china', 'brazil', 'europe', 'india']
+    bar_data = []
+    for country in all_countries:
+        m_aug  = _load_metrics(country, REPORT_DIR)
+        m_orig = _load_metrics(country, ORIGINAL_REPORT_DIR)
+        # 증강 결과가 있고 best_acc가 0보다 크면 증강 우선, 아니면 원본
+        if m_aug and m_aug.get('best_acc', 0) > 0:
+            best = m_aug['best_acc']
+            source = 'aug'
+        elif m_orig and m_orig.get('best_acc', 0) > 0:
+            best = m_orig['best_acc']
+            source = 'orig'
+        else:
+            continue
+        bar_data.append((country, best * 100, source))
+
+    if bar_data:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        names  = [c.upper() for c, _, _ in bar_data]
+        values = [v for _, v, _ in bar_data]
+        clrs   = [colors.get(c, '#666') for c, _, _ in bar_data]
+
+        bars = ax.bar(names, values, color=clrs)
+        ax.set_ylabel('Accuracy (%)')
+        ax.set_title('Best Accuracy Comparison')
+        # Y축 범위: 가장 낮은 값 기준 -5%p ~ 102%
+        ax.set_ylim(max(0, min(values) - 5), 102)
+        ax.bar_label(bars, fmt='%.2f%%', fontsize=11, padding=3)
+        ax.grid(True, axis='y', alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(chart_dir, 'accuracy_comparison.png'), dpi=120)
+        plt.close()
+        print(f"  비교 차트 저장: accuracy_comparison.png "
+              f"(국가 {len(bar_data)}개)")
+    else:
+        print("  [!] 비교 차트 생성 실패: 메트릭 없음")
+
+    print(f"\n  ✓ 모든 차트 저장 완료 → {chart_dir}")
+
+
 def export_models():
     print("\n" + "=" * 60)
     print("  STEP 5. 증강 모델 내보내기")
@@ -357,5 +553,6 @@ def export_models():
 if __name__ == '__main__':
     generate_configs()
     run_training()
+    analyze_and_visualize()
     export_models()
     print("\n  [🌟] 인도, 유럽 데이터 증강 훈련이 모두 종료되었습니다!")

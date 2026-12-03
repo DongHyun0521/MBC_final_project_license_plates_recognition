@@ -30,9 +30,9 @@ def get_model(model_name, num_classes):
     elif model_name == 'mobilenet_v3':
         m = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
         m.classifier[3] = nn.Linear(m.classifier[3].in_features, num_classes)
-    # elif model_name == 'resnet18':
-    #     m = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-    #     m.fc = nn.Linear(m.fc.in_features, num_classes)
+    elif model_name == 'resnet18':
+         m = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+         m.fc = nn.Linear(m.fc.in_features, num_classes)
     else:
         raise ValueError(f"알 수 없는 모델 이름: {model_name}")
     return m
@@ -68,14 +68,17 @@ def make_class_weights(class_counts, device):
     return torch.tensor(weights, dtype=torch.float32).to(device)
 
 
-def compute_balanced_metrics(model, dataloader, device, num_classes):
-    """클래스별 recall 평균(balanced_acc) + 일반 정확도 계산.
+def compute_balanced_metrics(model, dataloader, device, num_classes, return_confusion=False):
+    """클래스별 recall 평균(balanced_acc) + 일반 정확도 + (옵션) 혼동 행렬·precision·F1 계산.
     불균형 데이터에서 일반 정확도는 다수 클래스에 휘둘리므로 balanced_acc가 신뢰성 높음."""
     model.eval()
     correct_per_class = [0] * num_classes
     total_per_class = [0] * num_classes
+    tp = [0] * num_classes
+    fp = [0] * num_classes
     correct_total = 0
     total = 0
+    confusion = np.zeros((num_classes, num_classes), dtype=int)  # [실제][예측]
 
     with torch.no_grad():
         for inputs, labels in dataloader:
@@ -87,12 +90,137 @@ def compute_balanced_metrics(model, dataloader, device, num_classes):
                 mask = (labels == c)
                 correct_per_class[c] += (preds[mask] == c).sum().item()
                 total_per_class[c] += mask.sum().item()
+                tp[c] += ((preds == c) & (labels == c)).sum().item()
+                fp[c] += ((preds == c) & (labels != c)).sum().item()
+            # 혼동 행렬 누적
+            for l, p in zip(labels.cpu().numpy(), preds.cpu().numpy()):
+                confusion[l][p] += 1
 
     per_class_recall = [correct_per_class[c] / max(total_per_class[c], 1)
                         for c in range(num_classes)]
+    per_class_precision = [tp[c] / max(tp[c] + fp[c], 1) for c in range(num_classes)]
+    per_class_f1 = [
+        2 * per_class_precision[c] * per_class_recall[c]
+        / max(per_class_precision[c] + per_class_recall[c], 1e-8)
+        for c in range(num_classes)
+    ]
     balanced_acc = sum(per_class_recall) / num_classes
     overall_acc = correct_total / max(total, 1)
+
+    if return_confusion:
+        return overall_acc, balanced_acc, per_class_recall, per_class_precision, per_class_f1, confusion
     return overall_acc, balanced_acc, per_class_recall
+
+
+def plot_confusion_matrix(confusion, class_names, save_path, title='Confusion Matrix', normalize=False):
+    """혼동 행렬 시각화 (발표용 메인 슬라이드 추천)
+    normalize=True면 행 단위로 정규화 (실제 클래스별 비율 표시)"""
+    if normalize:
+        row_sums = confusion.sum(axis=1, keepdims=True)
+        cm = confusion / np.where(row_sums == 0, 1, row_sums)
+        fmt = '.2f'
+    else:
+        cm = confusion
+        fmt = 'd'
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+    im = ax.imshow(cm, cmap='Blues', vmin=0, vmax=1 if normalize else cm.max())
+
+    # 셀에 숫자 표시
+    threshold = (cm.max() / 2) if not normalize else 0.5
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            color = 'white' if cm[i][j] > threshold else 'black'
+            ax.text(j, i, format(cm[i][j], fmt), ha='center', va='center',
+                    color=color, fontsize=12, fontweight='bold')
+
+    ax.set_xticks(range(len(class_names)))
+    ax.set_yticks(range(len(class_names)))
+    ax.set_xticklabels(class_names, rotation=30, ha='right')
+    ax.set_yticklabels(class_names)
+    ax.set_xlabel('Predicted', fontsize=12)
+    ax.set_ylabel('Actual', fontsize=12)
+    ax.set_title(title, fontsize=13)
+    plt.colorbar(im, ax=ax)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=120)
+    plt.close()
+
+
+def plot_per_class_final_bar(per_class_recall, per_class_precision, per_class_f1,
+                              class_names, save_path, model_name=''):
+    """클래스별 최종 Precision/Recall/F1 막대차트 (발표용)
+    어느 나라가 잘 분류되고 어느 나라가 약한지 한눈에"""
+    x = np.arange(len(class_names))
+    width = 0.27
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    bars1 = ax.bar(x - width, per_class_precision, width, label='Precision', color='#4C72B0')
+    bars2 = ax.bar(x, per_class_recall, width, label='Recall', color='#DD8452')
+    bars3 = ax.bar(x + width, per_class_f1, width, label='F1 Score', color='#55A868')
+
+    # 막대 위 수치 표시
+    for bars in [bars1, bars2, bars3]:
+        for bar in bars:
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
+                    f'{bar.get_height():.3f}', ha='center', va='bottom', fontsize=8)
+
+    ax.set_xlabel('Country', fontsize=12)
+    ax.set_ylabel('Score', fontsize=12)
+    ax.set_title(f'{model_name} - Per-Class Final Metrics', fontsize=13)
+    ax.set_xticks(x)
+    ax.set_xticklabels(class_names)
+    ax.set_ylim(0, 1.15)
+    ax.legend(loc='lower right')
+    ax.grid(True, linestyle='--', alpha=0.3, axis='y')
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=120)
+    plt.close()
+
+
+def plot_country_model_comparison(summary_dict, save_path):
+    """여러 모델의 최종 성능 막대차트 (발표용 메인 비교 슬라이드)"""
+    models_list = [k for k in summary_dict.keys() if k != '_meta']
+    metrics_to_plot = ['balanced_acc', 'overall_acc', 'best_balanced_acc']
+    metric_labels = ['Balanced Acc (final)', 'Overall Acc (final)', 'Best Balanced Acc']
+
+    x = np.arange(len(models_list))
+    width = 0.27
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    colors = ['#4C72B0', '#DD8452', '#55A868']
+    for i, (m_key, m_label, c) in enumerate(zip(metrics_to_plot, metric_labels, colors)):
+        values = [summary_dict[m].get(m_key, 0) for m in models_list]
+        bars = ax.bar(x + (i - 1) * width, values, width, label=m_label, color=c)
+        for bar, val in zip(bars, values):
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
+                    f'{val:.3f}', ha='center', va='bottom', fontsize=9)
+
+    ax.set_xlabel('Model', fontsize=12)
+    ax.set_ylabel('Score', fontsize=12)
+    ax.set_title('Country Classifier - Model Comparison', fontsize=13)
+    ax.set_xticks(x)
+    ax.set_xticklabels(models_list)
+    ax.set_ylim(0, 1.15)
+    ax.legend(loc='lower right')
+    ax.grid(True, linestyle='--', alpha=0.3, axis='y')
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=120)
+    plt.close()
+
+
+def plot_lr_schedule(history_lr, save_path, model_name=''):
+    """학습률 스케줄 그래프 (코사인 어닐링 시각화)"""
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(history_lr, marker='.', color='#C44E52')
+    ax.set_xlabel('Epoch', fontsize=12)
+    ax.set_ylabel('Learning Rate', fontsize=12)
+    ax.set_title(f'{model_name} - Learning Rate Schedule (CosineAnnealingLR)', fontsize=13)
+    ax.set_yscale('log')
+    ax.grid(True, linestyle='--', alpha=0.5)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=120)
+    plt.close()
 
 
 def format_elapsed(seconds: float) -> str:
@@ -189,7 +317,7 @@ def run_classification_experiments():
     #   pin_memory:  GPU 사용 시 CPU→GPU 전송 속도 ↑
     #   persistent_workers: 매 epoch마다 worker 재생성 비용 절감
     use_cuda = torch.cuda.is_available()
-    num_workers = 4   # PaddleOCR/다른 프로세스와 CPU 경쟁 시 2로 줄이세요
+    num_workers = 2   # PaddleOCR/다른 프로세스와 CPU 경쟁 시 2로 줄이세요
     dataloaders = {
         'train': DataLoader(
             image_datasets['train'], batch_size=batch_size,
@@ -213,7 +341,7 @@ def run_classification_experiments():
     experiments = [
         'efficientnet_b0',
         'mobilenet_v3',
-        # 'resnet18',
+        'resnet18',
     ]
 
     time_summary = {}
@@ -386,9 +514,42 @@ def run_classification_experiments():
         plt.savefig(f'plot_{exp_name}.png')
         plt.close()
 
-        # ── ONNX 변환 ──
-        print(f"  [{exp_name}] 베스트 모델 로드해서 ONNX 변환 중...")
+        # ── 학습률 스케줄 그래프 (코사인 어닐링 시각화) ──
+        plot_lr_schedule(history['lr'], f'plot_lr_{exp_name}.png', model_name=exp_name)
+        print(f"  [{exp_name}] 학습률 그래프 저장: plot_lr_{exp_name}.png")
+
+        # ── 베스트 모델 로드해서 최종 평가 (혼동 행렬 + 클래스별 지표) ──
+        print(f"  [{exp_name}] 베스트 모델 로드해서 최종 평가 중...")
         model.load_state_dict(torch.load(f'best_{exp_name}.pt'))
+        overall_acc_final, balanced_acc_final, recalls, precisions, f1s, confusion = \
+            compute_balanced_metrics(model, dataloaders['val'], device, num_classes,
+                                     return_confusion=True)
+
+        # 혼동 행렬 (정수 카운트 + 정규화 비율)
+        plot_confusion_matrix(confusion, class_names,
+                              f'confusion_{exp_name}.png',
+                              title=f'{exp_name} - Confusion Matrix')
+        plot_confusion_matrix(confusion, class_names,
+                              f'confusion_{exp_name}_normalized.png',
+                              title=f'{exp_name} - Confusion Matrix (Normalized)',
+                              normalize=True)
+        print(f"  [{exp_name}] 혼동 행렬 저장: confusion_{exp_name}.png + _normalized.png")
+
+        # 클래스별 최종 Precision/Recall/F1 막대차트
+        plot_per_class_final_bar(recalls, precisions, f1s, class_names,
+                                 f'per_class_metrics_{exp_name}.png',
+                                 model_name=exp_name)
+        print(f"  [{exp_name}] 클래스별 최종 지표 저장: per_class_metrics_{exp_name}.png")
+
+        # time_summary에 최종 지표도 함께 저장 (모델 비교 차트용)
+        time_summary[exp_name]['overall_acc'] = float(overall_acc_final)
+        time_summary[exp_name]['balanced_acc'] = float(balanced_acc_final)
+        time_summary[exp_name]['per_class_recall'] = recalls
+        time_summary[exp_name]['per_class_precision'] = precisions
+        time_summary[exp_name]['per_class_f1'] = f1s
+        time_summary[exp_name]['confusion'] = confusion.tolist()
+
+        # ── ONNX 변환 ──
         export_to_onnx(model, exp_name, f'best_{exp_name}.onnx', device)
 
         print(f"\n[{exp_name}] 실험 종료! 최고 Balanced Acc: {best_balanced_acc:.4f}\n")
@@ -406,6 +567,11 @@ def run_classification_experiments():
     print("-" * 75)
     print(f"전체 실험 소요 시간: {format_elapsed(overall_elapsed)} ({overall_elapsed:.1f}s)")
     print("=" * 75)
+
+    # ═══ 모델 비교 막대차트 (발표용 메인 슬라이드) ═══
+    if len([k for k in time_summary if k != '_meta']) >= 2:
+        plot_country_model_comparison(time_summary, 'comparison_country_models.png')
+        print("  모델 비교 차트 저장: comparison_country_models.png")
 
     time_summary['_meta'] = {
         'total_seconds': overall_elapsed,

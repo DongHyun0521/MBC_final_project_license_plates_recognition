@@ -20,3 +20,6 @@ yolo_train_data_v1/
 korea_ev/
 
 finetuned_models/
+
+# 실제 환경 테스트용 번호판 사진 (저작권·개인정보)
+googling/

@@ -102,9 +102,9 @@ Python 3.10 · FastAPI · Ultralytics YOLOv11 · PyTorch / torchvision · Paddle
 | `finetuning_ocr.py`, `finetuning_ocr_aug.py` | 국가별 PaddleOCR 학습 (일반 / 증강) |
 | `finetuning_ev_classifier.py` | 전기차 번호판 분류 학습 |
 | `preprocess_codes/` | 국가별 데이터셋 전처리 |
-| `googling/` | 실제 환경 테스트용 국가별 번호판 이미지 |
 
 > 학습된 모델 가중치(`finetuned_models/`)와 원본 데이터셋은 용량 문제로 저장소에 포함하지 않았습니다.
+> 실제 환경 테스트에 쓴 번호판 사진(인터넷 검색 이미지, 직접 촬영한 다른 사람의 차량)은 저작권과 개인정보 때문에 올리지 않았습니다.
 
 ---
 
